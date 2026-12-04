@@ -1,11 +1,7 @@
-streamlit
+streamlit>=1.50
 pandas
-requests
 numpy
-matplotlib
-seaborn
-xgboost
-joblib
 scikit-learn
-st-pages
-plotly
+altair
+xgboost
+requests
