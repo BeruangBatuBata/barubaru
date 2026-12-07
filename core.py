@@ -1,7 +1,16 @@
 """Lapisan data & analitik (tanpa UI). Skema CSV: lihat COLS; daftar hero dipisah '|'."""
-import itertools, random
+import itertools, math, random
 import numpy as np, pandas as pd, streamlit as st
 import parsing
+
+def _dfkey(d):
+    """Cheap cache key for a games table: avoids hashing the list columns on every call."""
+    return (d.attrs.get("key"), len(d), str(d.date.min()), str(d.date.max()), int(d.match_id.sum()))
+
+
+def _cache(f):
+    return st.cache_data(show_spinner=False, hash_funcs={pd.DataFrame: _dfkey})(f)
+
 
 SEP = "|"
 LISTS = ["blue_picks", "red_picks", "blue_bans", "red_bans"]
@@ -41,7 +50,7 @@ def prepare(df):
     return df.reset_index(drop=True)
 
 
-@st.cache_data(show_spinner=False)
+@_cache
 def picks_long(df):
     """Satu baris per (pertandingan, sisi, hero) lengkap dengan hero lawan."""
     parts = []
@@ -53,20 +62,50 @@ def picks_long(df):
     return pd.concat(parts, ignore_index=True).dropna(subset=["hero"])
 
 
+def reliability(n):
+    """Sample-size label: Low < 10, Medium 10-29, High >= 30."""
+    return "●●● High" if n >= 30 else "●● Medium" if n >= 10 else "● Low"
+
+
+def wilson(w, n, z=1.96):
+    """95% Wilson score interval (in %) for a win rate of w wins in n games."""
+    if n <= 0:
+        return float("nan"), float("nan")
+    p, d = w / n, 1 + z * z / n
+    c, m = p + z * z / (2 * n), z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n))
+    return (c - m) / d * 100, (c + m) / d * 100
+
+
+def ci_text(w, n):
+    lo, hi = wilson(w, n)
+    return "-" if n <= 0 else f"{lo:.0f}–{hi:.0f}"
+
+
+def data_quality(df, known=None):
+    """Completeness summary: games with fewer than 5 picks on a side, and picked heroes without a profile in hero_data.py."""
+    n = len(df)
+    bad = (df.blue_picks.str.len() != 5) | (df.red_picks.str.len() != 5)
+    picked = {h for c in ("blue_picks", "red_picks") for l in df[c] for h in l}
+    return {"games": n, "incomplete": int(bad.sum()), "pct": float(bad.mean() * 100) if n else 0.0,
+            "by_tournament": df[bad].groupby("tournament").size().sort_values(ascending=False).head(5).to_dict(),
+            "missing": sorted(h for h in picked if known is not None and h not in known)}
+
+
 def agg(L, key):
     t = L.groupby(key).win.agg(Games="size", Wins="sum").reset_index()
     t["Win %"] = t.Wins / t.Games * 100
+    t["Sample"] = t.Games.map(reliability)
     return t
 
 
-@st.cache_data(show_spinner=False)
+@_cache
 def bans_long(df):
     parts = [pd.DataFrame({"match_id": df.match_id, "team": df[s], "hero": df[f"{s}_bans"]}).explode("hero")
              for s in ("blue", "red")]
     return pd.concat(parts, ignore_index=True).dropna(subset=["hero"])
 
 
-@st.cache_data(show_spinner=False)
+@_cache
 def hero_stats(df, team=None):
     """Tanpa tim: seluruh game. Dengan tim: pick & ban milik tim itu, dibagi jumlah game tim itu."""
     L, B, n = picks_long(df), bans_long(df), len(df)
@@ -81,28 +120,30 @@ def hero_stats(df, team=None):
     t["Win %"] = (t.Wins / t.Picks.where(t.Picks > 0)) * 100
     side = L.pivot_table(index="hero", columns="side", values="win", aggfunc="mean") * 100
     t = t.join(side.rename(columns={"blue": "Blue Win %", "red": "Red Win %"}))
+    t["Win % 95% CI"] = [ci_text(w, n) for w, n in zip(t.Wins, t.Picks)]
+    t["Sample"] = t.Picks.map(reliability)
     return t.reset_index(names="Hero").sort_values("Presence %", ascending=False)
 
 
-@st.cache_data(show_spinner=False)
+@_cache
 def matchups(df, hero, team=None, opp=False):
     """Win rate `hero` melawan tiap hero lawan. team+opp=False: pick tim itu; opp=True: pick LAWAN tim itu."""
     L = picks_long(df)
     if team:
         L = L[(L.opp_team if opp else L.team) == team]
-    return agg(L[L.hero == hero].explode("enemy"), "enemy").rename(columns={"enemy": "Lawan"})
+    return agg(L[L.hero == hero].explode("enemy"), "enemy").rename(columns={"enemy": "Opponent"})
 
 
-@st.cache_data(show_spinner=False)
+@_cache
 def counter_pairs(df, min_games, team=None, opp=False):
     L = picks_long(df)
     if team:
         L = L[(L.opp_team if opp else L.team) == team]
-    t = agg(L.explode("enemy"), ["hero", "enemy"]).rename(columns={"hero": "Hero", "enemy": "Lawan"})
+    t = agg(L.explode("enemy"), ["hero", "enemy"]).rename(columns={"hero": "Hero", "enemy": "Opponent"})
     return t[t.Games >= min_games]
 
 
-@st.cache_data(show_spinner=False)
+@_cache
 def pair_stats(df, min_games, team=None, focus=()):
     """Duo hero satu tim. focus: 1 hero = semua duo dengan hero itu; 2 hero = duo itu saja."""
     rows = []
@@ -115,14 +156,15 @@ def pair_stats(df, min_games, team=None, focus=()):
     f = set(focus)
     if f:
         p = p[(p["Hero A"].isin(f) | p["Hero B"].isin(f)) if len(f) == 1 else (p["Hero A"].isin(f) & p["Hero B"].isin(f))]
-    cols = ["Hero A", "Hero B", "Games", "Wins", "Win %", "Paling sering dipakai", "Terakhir main"]
+    cols = ["Hero A", "Hero B", "Games", "Wins", "Win %", "Sample", "Most used by", "Last played"]
     if p.empty:
         return pd.DataFrame(columns=cols)
     g = p.groupby(["Hero A", "Hero B"])
     out = g.win.agg(Games="size", Wins="sum").reset_index()
     out["Win %"] = out.Wins / out.Games * 100
-    out["Paling sering dipakai"] = g.team.agg(lambda s: f"{s.value_counts().index[0]} ({s.value_counts().iloc[0]}g)").values
-    out["Terakhir main"] = pd.to_datetime(g.date.max().values).strftime("%Y-%m-%d")
+    out["Sample"] = out.Games.map(reliability)
+    out["Most used by"] = g.team.agg(lambda s: f"{s.value_counts().index[0]} ({s.value_counts().iloc[0]}g)").values
+    out["Last played"] = pd.to_datetime(g.date.max().values).strftime("%Y-%m-%d")
     return out[out.Games >= min_games][cols]
 
 
@@ -135,7 +177,7 @@ def from_liquipedia(matches):
             continue
         stype, sprio = parsing.get_stage_info(m.get("pagename"), m.get("section"))
         ts = m.get("timestamp")
-        date = pd.to_datetime(ts, unit="s", errors="coerce") if ts else pd.to_datetime(m.get("date"), errors="coerce")
+        date = parsing.to_wib(pd.to_datetime(ts, unit="s", utc=True, errors="coerce") if ts else m.get("date"))  # UTC → WIB
         for g in m.get("match2games", []):
             w, go, ex = str(g.get("winner", "")), g.get("opponents") or [], g.get("extradata") or {}
             if w not in ("1", "2") or len(go) < 2:
@@ -154,7 +196,7 @@ def from_liquipedia(matches):
     return pd.DataFrame(rows, columns=COLS + ["stage_priority"])
 
 
-@st.cache_data(show_spinner=False)
+@_cache
 def trending(df, min_games, up=True, team=None, n_days=7, hero_level=False):
     """Bandingkan N hari bermain terakhir dengan N hari bermain sebelumnya (hari tanpa pertandingan dilewati)."""
     d = df.date.dt.normalize()
@@ -162,11 +204,11 @@ def trending(df, min_games, up=True, team=None, n_days=7, hero_level=False):
     cd, pd_ = days[-n_days:], days[-2 * n_days:-n_days]
     cur, prev = df[d.isin(cd)], df[d.isin(pd_)]
     fmt = lambda ds: f"{pd.Timestamp(ds[0]):%d %b} – {pd.Timestamp(ds[-1]):%d %b %Y}" if len(ds) else "-"
-    info = (f"Terbaru: {len(cur)} game ({fmt(cd)}) · Sebelumnya: {len(prev)} game ({fmt(pd_)}). "
-            "Baris hanya muncul bila memenuhi minimal game di kedua periode.")
+    info = (f"Latest: {len(cur)} games ({fmt(cd)}) · Previous: {len(prev)} games ({fmt(pd_)}). "
+            "Rows only appear if they meet the minimum games in both periods.")
     has = lambda x: team is None or bool(((x.blue == team) | (x.red == team)).any())
     if cur.empty or prev.empty or not has(cur) or not has(prev):
-        return pd.DataFrame(), info + " Salah satu periode tidak punya game untuk pilihan ini."
+        return pd.DataFrame(), info + " One of the periods has no games for this selection."
     if hero_level:
         keep = ["Hero", "Picks", "Pick %", "Win %"]
         a, b = hero_stats(cur, team)[keep], hero_stats(prev, team)[keep]
@@ -179,3 +221,29 @@ def trending(df, min_games, up=True, team=None, n_days=7, hero_level=False):
     t["Δ Win %"] = t["Win % now"] - t["Win % before"]
     t = t[t["Δ Win %"] > 0] if up else t[t["Δ Win %"] < 0]
     return t.sort_values("Δ Win %", ascending=not up), info
+
+
+@_cache
+def meta_change(df, n_days=7):
+    """Hero presence and win rate over the last n match days vs the n match days before. Returns (table, info)."""
+    d = df.date.dt.normalize()
+    days = sorted(d.dropna().unique())
+    cd, pdays = days[-n_days:], days[-2 * n_days:-n_days]
+    cur, prev = df[d.isin(cd)], df[d.isin(pdays)]
+    fmt = lambda ds: f"{pd.Timestamp(ds[0]):%d %b} – {pd.Timestamp(ds[-1]):%d %b %Y}" if len(ds) else "-"
+    info = {"cur_games": len(cur), "prev_games": len(prev), "range": fmt(cd), "prev_range": fmt(pdays)}
+    if cur.empty:
+        return pd.DataFrame(), info
+    t = hero_stats(cur)[["Hero", "Picks", "Bans", "Presence %", "Win %"]]
+    if prev.empty:
+        return t.assign(**{"Presence % before": float("nan"), "Win % before": float("nan"), "Δ Presence": float("nan"),
+                           "Δ Win %": float("nan"), "Sample": t.Picks.map(reliability)}), info
+    b = hero_stats(prev)[["Hero", "Presence %", "Win %"]].rename(columns={"Presence %": "Presence % before", "Win %": "Win % before"})
+    t = t.merge(b, on="Hero", how="outer")  # outer: heroes that disappeared are visible too
+    for col in ("Picks", "Bans", "Presence %", "Presence % before"):
+        t[col] = t[col].fillna(0)
+    t["Picks"] = t["Picks"].astype(int)
+    t["Sample"] = t.Picks.map(reliability)
+    t["Δ Presence"] = t["Presence %"] - t["Presence % before"]
+    t["Δ Win %"] = t["Win %"] - t["Win % before"]
+    return t, info

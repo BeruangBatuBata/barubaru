@@ -1,6 +1,6 @@
 """Simulasi peluang playoff (Monte Carlo), tanpa UI.
 Tie-break (sama dengan versi lama): menang seri → selisih game → selisih game H2H antar tim yang seri → acak."""
-import json, math, os
+import json, math, os, re
 import numpy as np, pandas as pd
 import parsing
 
@@ -37,7 +37,7 @@ def split_matches(matches, cutoff=None):
     cutoff: seri yang tanggalnya SETELAH cutoff diperlakukan belum dimainkan; hasil nyatanya ada di `actual`
     {(A,B,tanggal): (pemenang, game A, game B)}; `full` = semua seri selesai (untuk rank akhir nyata)."""
     played, unplayed, teams, actual, full = [], [], set(), {}, []
-    cut = pd.to_datetime(cutoff, utc=True) if cutoff is not None else None
+    cut = pd.Timestamp(cutoff).tz_localize(parsing.WIB).tz_convert("UTC") if cutoff is not None else None  # cutoff is WIB
     for m in matches:
         o = [parsing.normalize_team(x.get("name")) for x in m.get("match2opponents", [])]
         if len(o) < 2 or not o[0] or not o[1] or "TBD" in (o[0].upper(), o[1].upper()):
@@ -74,7 +74,7 @@ def actual_code(res):
 
 
 def actual_label(a, b, res):
-    return f"Sesuai hasil nyata: {a} {res[1]}-{res[2]} {b}"
+    return f"Actual result: {a} {res[1]}-{res[2]} {b}"
 
 def _base(teams, played):
     n = len(teams)
@@ -113,8 +113,8 @@ def standings(teams, played):
     D = GW - GL
     o = _order(W, D, np.zeros_like(Dp), Dp, np.zeros(len(teams)))
     return pd.DataFrame({"Rank": range(1, len(o) + 1), "Team": [teams[i] for i in o],
-                         "Seri (M-K)": [f"{W[i]}-{L[i]}" for i in o],
-                         "Game (M-K)": [f"{GW[i]}-{GL[i]}" for i in o], "Selisih": [int(D[i]) for i in o]})
+                         "Series (W-L)": [f"{W[i]}-{L[i]}" for i in o],
+                         "Games (W-L)": [f"{GW[i]}-{GL[i]}" for i in o], "Diff": [int(D[i]) for i in o]})
 
 
 def outcome_table(bo, p):
@@ -131,12 +131,12 @@ def outcome_table(bo, p):
 
 
 def outcome_labels(a, b, bo, actual=None):
-    lab = [("Acak", "random")]
+    lab = [("Random", "random")]
     if actual:
         lab.append((actual_label(a, b, actual), actual_code(actual)))
-    lab += [(f"{a} menang (skor acak)", "A*"), (f"{b} menang (skor acak)", "B*")]
+    lab += [(f"{a} wins (any score)", "A*"), (f"{b} wins (any score)", "B*")]
     for code, wa, wb, _ in outcome_table(bo if bo in (1, 2, 3, 5, 7) else 3, .5):
-        lab.append(("Seri 1-1" if code == "DRAW" else f"{a if code[0] == 'A' else b} menang {max(wa, wb)}-{min(wa, wb)}", code))
+        lab.append(("1-1 draw" if code == "DRAW" else f"{a if code[0] == 'A' else b} wins {max(wa, wb)}-{min(wa, wb)}", code))
     return lab
 
 
@@ -175,13 +175,175 @@ def simulate(teams, played, unplayed, forced, n_sim=5000, mode="strength", seed=
 
 def result_table(teams, ranks, n_sim, brackets, current, final=None):
     n, pos = len(teams), np.arange(1, len(teams) + 1)
-    df = pd.DataFrame({"Team": teams, "Rank sekarang": [current[t] for t in teams],
-                       "Rata-rata rank": (ranks * pos).sum(1) / n_sim,
-                       "Terbaik": [int(np.nonzero(r)[0].min() + 1) for r in ranks],
-                       "Terburuk": [int(np.nonzero(r)[0].max() + 1) for r in ranks]})
+    df = pd.DataFrame({"Team": teams, "Current rank": [current[t] for t in teams],
+                       "Avg. rank": (ranks * pos).sum(1) / n_sim,
+                       "Best": [int(np.nonzero(r)[0].min() + 1) for r in ranks],
+                       "Worst": [int(np.nonzero(r)[0].max() + 1) for r in ranks]})
     if final:
-        df.insert(2, "Rank akhir nyata", [final.get(t) for t in teams])
+        df.insert(2, "Actual final rank", [final.get(t) for t in teams])
     for b in brackets:
         s, e = int(b["start"]), min(int(b.get("end") or n), n)
         df[f"{b['name']} (%)"] = ranks[:, s - 1:e].sum(1) / n_sim * 100
-    return df.sort_values("Rata-rata rank").reset_index(drop=True)
+    return df.sort_values("Avg. rank").reset_index(drop=True)
+
+
+def count_walkovers(matches):
+    """Series flagged as walkover/forfeit in the data (the `walkover` field is empty or '0' otherwise)."""
+    return sum(1 for m in matches if str(m.get("walkover") or "").strip().lower() not in ("", "0", "none", "false"))
+
+
+def stages_of(ms):
+    """{stage name: priority} for a list of raw matches."""
+    out = {}
+    for m in ms:
+        s, pr = parsing.get_stage_info(m.get("pagename"), m.get("section"))
+        out[s] = pr
+    return out
+
+
+def default_stages(info):
+    """Everything except playoff-type stages (priority 40); all stages if that leaves nothing."""
+    return [s for s, pr in info.items() if pr < 40] or list(info)
+
+
+def filter_stages(ms, stages):
+    return [m for m in ms if parsing.get_stage_info(m.get("pagename"), m.get("section"))[0] in stages]
+
+
+_GROUP = re.compile(r"^group\s+\w+$", re.I)
+
+
+def auto_groups(ms):
+    """Groups from the match `section` field ("Group A"): {group: [teams]}. Empty unless every team sits in exactly one group."""
+    where = {}
+    for m in ms:
+        sec = str(m.get("section") or "").strip()
+        o = [parsing.normalize_team(x.get("name")) for x in m.get("match2opponents", [])]
+        if _GROUP.match(sec) and len(o) >= 2:
+            for t in o[:2]:
+                where.setdefault(t, set()).add(sec.title())
+    if len({g for v in where.values() for g in v}) < 2 or any(len(v) != 1 for v in where.values()):
+        return {}
+    out = {}
+    for t, v in sorted(where.items()):
+        out.setdefault(next(iter(v)), []).append(t)
+    return dict(sorted(out.items()))
+
+
+def ratings(teams, played):
+    """Smoothed game win rate per team: the same strength model the simulator uses."""
+    _, W, L, GW, GL, _ = _base(teams, played)
+    return dict(zip(teams, ((GW + 3) / (GW + GL + 6)).tolist()))
+
+
+def series_odds(ra, rb, bo=3, mode="strength"):
+    """{'A': P(A wins), 'draw': P(draw), 'B': P(B wins)} for one series from the two team ratings (log5)."""
+    p = .5 if mode == "even" else ra * (1 - rb) / (ra * (1 - rb) + rb * (1 - ra))
+    rows = outcome_table(bo if bo in (1, 2, 3, 5, 7) else 3, p)
+    return {"A": sum(r[3] for r in rows if r[0][0] == "A"), "draw": sum(r[3] for r in rows if r[0] == "DRAW"),
+            "B": sum(r[3] for r in rows if r[0][0] == "B")}
+
+
+def simulate_groups(played, unplayed, full, forced, brackets, groups, n_sim, mode, show_final):
+    """Standings, final-position odds and rank heat-map data for every group. Pure function (no UI), cacheable."""
+    cur_all, res_all, heat = [], [], []
+    for g, ts in groups.items():
+        T = sorted(ts)
+        if len(T) < 2:
+            continue
+        inside = lambda m: m[0] in ts and m[1] in ts
+        P, U = [m for m in played if inside(m)], [m for m in unplayed if inside(m)]
+        cur = standings(T, P)
+        ranks = simulate(T, P, U, forced, n_sim, mode)
+        fin = None
+        if show_final:
+            f = standings(T, [m for m in full if inside(m)])
+            fin = dict(zip(f.Team, f.Rank))
+        res = result_table(T, ranks, n_sim, brackets, dict(zip(cur.Team, cur.Rank)), fin)
+        h = pd.DataFrame(ranks / n_sim * 100, index=T, columns=range(1, len(T) + 1))
+        heat.append(h.rename_axis(index="Team", columns="Rank").stack().rename("Probability %").reset_index().assign(Group=g))
+        cur.insert(0, "Group", g)
+        res.insert(0, "Group", g)
+        cur_all.append(cur)
+        res_all.append(res)
+    return pd.concat(cur_all), pd.concat(res_all), pd.concat(heat)
+
+
+def overview_odds(matches, tournament, stages=None, n_sim=2000, mode="strength", cutoff=None):
+    """Standings + odds for one tournament with the saved config (or defaults). No UI. Returns None if too little data."""
+    ms = [m for m in matches if m.get("tournament", "Unknown") == tournament]
+    ms = filter_stages(ms, stages or default_stages(stages_of(ms)))
+    teams, played, unplayed, actual, full = split_matches(ms, cutoff)
+    if len(teams) < 2:
+        return None
+    cfg = load_config(tournament)
+    groups = {"All": teams}
+    if cfg["format"] == "groups":
+        gs = cfg.get("groups") or auto_groups(ms)
+        if gs:
+            groups = {g: [t for t in ts if t in teams] for g, ts in gs.items()}
+    return simulate_groups(tuple(played), tuple(unplayed), tuple(full), {}, cfg["brackets"], groups, n_sim, mode, False)
+
+
+def has_config(tournament):
+    """True if a saved bracket configuration exists for this tournament (otherwise the defaults are used)."""
+    return os.path.exists(os.path.join("configs", f"{tournament.replace(' ', '_')}.json"))
+
+
+def team_games(teams, played):
+    """Total games played per team (how much evidence the rating is based on)."""
+    _, W, L, GW, GL, _ = _base(teams, played)
+    return dict(zip(teams, (GW + GL).tolist()))
+
+
+def _finished_series(ms):
+    """[(WIB time, team A, team B, games A, games B, winner 1/2, stage)] for finished series, oldest first."""
+    out = []
+    for m in ms:
+        o = [parsing.normalize_team(x.get("name")) for x in m.get("match2opponents", [])]
+        w = str(m.get("winner", ""))
+        if len(o) < 2 or not o[0] or not o[1] or w not in ("1", "2"):
+            continue
+        s = [0, 0]
+        for g in m.get("match2games", []):
+            gw = str(g.get("winner"))
+            if gw in ("1", "2"):
+                s[int(gw) - 1] += 1
+        stage = parsing.get_stage_info(m.get("pagename"), m.get("section"))[0]
+        out.append((parsing.to_wib(m.get("date")), o[0], o[1], s[0], s[1], int(w), stage))
+    out.sort(key=lambda r: r[0] if pd.notna(r[0]) else pd.Timestamp.min)
+    return out
+
+
+def recent_form(ms, n=5):
+    """{team: '🟩🟥🟩…'} for the last n finished series, oldest on the left."""
+    res = {}
+    for _, a, b, _, _, w, _ in _finished_series(ms):
+        res.setdefault(a, []).append("🟩" if w == 1 else "🟥")
+        res.setdefault(b, []).append("🟩" if w == 2 else "🟥")
+    return {t: "".join(v[-n:]) for t, v in res.items()}
+
+
+def recent_results(ms, n=8):
+    rows = [{"When (WIB)": "TBA" if pd.isna(t) else f"{t:%a %d %b %H:%M}", "Team A": a, "Score": f"{sa}–{sb}", "Team B": b, "Stage": stg}
+            for t, a, b, sa, sb, w, stg in reversed(_finished_series(ms))][:n]
+    return pd.DataFrame(rows, columns=["When (WIB)", "Team A", "Score", "Team B", "Stage"])
+
+
+def match_center(ms, n_up=8, n_res=8, now=None):
+    """(upcoming series with win odds, latest results) from one tournament's raw matches. Stale schedule entries are skipped."""
+    teams, played, unplayed, _, _ = split_matches(ms)
+    rt, gp, form = ratings(teams, played), team_games(teams, played), recent_form(ms)
+    now = now if now is not None else parsing.to_wib(pd.Timestamp.now("UTC"))
+    rows = []
+    for a, b, dt, bo in unplayed:
+        t = parsing.to_wib(dt)
+        if pd.notna(t) and t < now - pd.Timedelta(days=1):
+            continue
+        o = series_odds(rt[a], rt[b], bo)
+        rows.append({"_t": t, "When (WIB)": "TBA" if pd.isna(t) else f"{t:%a %d %b %H:%M}", "Team A": a, "Team B": b, "BO": bo,
+                     "A wins %": o["A"] * 100, "Draw %": o["draw"] * 100, "B wins %": o["B"] * 100,
+                     "Form A": form.get(a, ""), "Form B": form.get(b, ""), "Games (min)": min(gp[a], gp[b])})
+    rows.sort(key=lambda r: r["_t"] if pd.notna(r["_t"]) else pd.Timestamp.max)
+    cols = ["When (WIB)", "Team A", "Team B", "BO", "A wins %", "Draw %", "B wins %", "Form A", "Form B", "Games (min)"]
+    return pd.DataFrame([{k: v for k, v in r.items() if k != "_t"} for r in rows[:n_up]], columns=cols), recent_results(ms, n_res)

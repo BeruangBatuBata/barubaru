@@ -1,8 +1,34 @@
-# Daftar pekerjaan berikutnya (poin 5-8 dari evaluasi)
+# Remaining work
 
-5. Kinerja: kunci cache berbasis versi data (bukan hash tabel besar), tombol "Latih ulang" eksplisit untuk model draft,
-   st.form untuk skenario playoff agar tidak rerun tiap pilihan.
-6. Filter rentang tanggal global ("N minggu terakhir") agar meta antar-season tidak tercampur.
-7. Angka menyesatkan: peringatan sampel kecil / interval kepercayaan; asumsi playoff per liga yang bisa dikonfigurasi
-   (tie-break, poin BO2, zona waktu WIB); dukungan format Swiss/bracket gugur; peringatan bila akurasi draft ~50%.
-8. Pemeliharaan manual: halaman "Kualitas data" untuk hero/tim tanpa profil atau alias; alias tim di file konfigurasi.
+## Done
+- Auto-discovery of tournaments, URL-remembered selection, data freshness, progress bar
+- Bulk (global) fetching grouped by `parent`, resumable, API-quota aware; hourly GitHub Actions sync
+- League-first filters; stage/qualifier pages grouped under their parent event
+- Global time-range filter; dates and weeks in WIB (UTC+7)
+- Small-sample warnings (Sample column, 95% Wilson CI) and incomplete-hero-data banner
+- English UI
+- Performance: cheap cache keys for the games table, explicit "Retrain" for the draft model, scenarios inside `st.form`
+- Playoff: groups auto-filled from the match `section`; walkover count shown; reusable pure functions
+  (`simulate_groups`, `overview_odds`, `ratings`, `series_odds`, stage helpers) for the overview page
+
+## Overview page (audience: people following the competitive scene)
+Built: focus-tournament selector, Match center (blocks 1), Standings + odds (3), Meta changes (2). Remaining blocks below.
+Principles: one focus tournament chosen at the top (default: latest live); each block states its scope; short blocks with
+"see all" links to the detail pages; blocks are independent (one failing must not break the others).
+1. DONE Match center: upcoming series with win odds (from `series_odds`) and each team's last results
+2. DONE Meta with change: top heroes, rising and falling vs the previous period, with Sample badges
+3. DONE Standings + odds: from `overview_odds` for the focus tournament (needs series-level data)
+4. Hero map: presence vs win rate scatter
+5. Team form / power ranking (from `ratings`)
+6. Role meta (heroes per EXP/Jungle/Mid/Gold/Roam)
+7. Auto highlights (threshold rules; must respect the small-sample limits)
+
+## Still open
+- Walkovers: confirm against real data that standings/game difference match the league rules (check the caption count and send an example)
+- Swiss and elimination-bracket formats in Playoff Odds
+- Data quality page; team aliases in a config file instead of code
+- Hero Detail: team filter; relative "last played"; Sample column in trending tables
+- Monitor repository size weekly (`"size"` from the GitHub API); if it grows > 10 MB/week, store only the fields the app uses
+- Decide the future of the published single-file web version (still Indonesian, much simpler than the Streamlit app)
+- Restrict access to the Streamlit app so others cannot use the API quota
+- Default selection when the URL is empty (nothing is loaded automatically today)
