@@ -1,6 +1,6 @@
 """Simulasi peluang playoff (Monte Carlo), tanpa UI.
 Tie-break (sama dengan versi lama): menang seri → selisih game → selisih game H2H antar tim yang seri → acak."""
-import json, math, os, re
+import collections, json, math, os, re
 import numpy as np, pandas as pd
 import parsing
 
@@ -11,7 +11,7 @@ DEFAULT_BRACKETS = [{"start": 1, "end": 2, "name": "Upper Bracket"},
 
 def load_config(tournament):
     """Baca configs/<Nama_Turnamen>.json (format yang sama dengan versi lama) atau pakai default."""
-    cfg = {"format": "single_table", "groups": {}, "brackets": DEFAULT_BRACKETS}
+    cfg = {"format": "single_table", "groups": {}, "brackets": DEFAULT_BRACKETS, "stages": []}
     path = os.path.join("configs", f"{tournament.replace(' ', '_')}.json")
     try:
         with open(path, encoding="utf-8") as f:
@@ -32,12 +32,13 @@ def _bo(m, s):
         return 2 if s == [1, 1] else max(3, 2 * max(s) - 1)
 
 
-def split_matches(matches, cutoff=None):
+def split_matches(matches, cutoff=None, tz="UTC"):
     """Return (tim, played, unplayed, actual, full).
     cutoff: seri yang tanggalnya SETELAH cutoff diperlakukan belum dimainkan; hasil nyatanya ada di `actual`
     {(A,B,tanggal): (pemenang, game A, game B)}; `full` = semua seri selesai (untuk rank akhir nyata)."""
     played, unplayed, teams, actual, full = [], [], set(), {}, []
-    cut = pd.Timestamp(cutoff).tz_localize(parsing.WIB).tz_convert("UTC") if cutoff is not None else None  # cutoff is WIB
+    cut = (pd.Timestamp(cutoff).tz_localize(tz, ambiguous=True, nonexistent="shift_forward").tz_convert("UTC")
+           if cutoff is not None else None)  # cutoff is local time in `tz`
     for m in matches:
         o = [parsing.normalize_team(x.get("name")) for x in m.get("match2opponents", [])]
         if len(o) < 2 or not o[0] or not o[1] or "TBD" in (o[0].upper(), o[1].upper()):
@@ -206,11 +207,21 @@ def default_stages(info):
     return [s for s, pr in info.items() if pr < 40] or list(info)
 
 
+def default_stage(ms, info):
+    """One stage to simulate by default: the first regular stage that still has unplayed series, else the first regular stage.
+    (Groups and brackets are read per stage, so a single stage is the sensible starting point.)"""
+    regular = sorted(default_stages(info), key=lambda s: (info[s], s))
+    for s in regular:
+        if split_matches(filter_stages(ms, [s]))[2]:
+            return [s]
+    return regular[:1] or list(info)[:1]
+
+
 def filter_stages(ms, stages):
     return [m for m in ms if parsing.get_stage_info(m.get("pagename"), m.get("section"))[0] in stages]
 
 
-_GROUP = re.compile(r"^group\s+\w+$", re.I)
+_GROUP = re.compile(r"^(?:.*\s)?group\s+\w+$", re.I)
 
 
 def auto_groups(ms):
@@ -234,6 +245,23 @@ def ratings(teams, played):
     """Smoothed game win rate per team: the same strength model the simulator uses."""
     _, W, L, GW, GL, _ = _base(teams, played)
     return dict(zip(teams, ((GW + 3) / (GW + GL + 6)).tolist()))
+
+
+def power_table(ms, tz="UTC", n_form=5):
+    """Power ranking for one tournament's raw matches: smoothed game win rate (same strength model as the simulator),
+    series and game records, and recent form. Not adjusted for schedule strength. Pure function (no UI)."""
+    teams, played, _, _, _ = split_matches(ms)
+    if not teams or not played:
+        return pd.DataFrame(columns=["Rank", "Team", "Strength %", "Series (W-L)", "Games (W-L)", "Game win %", "Form", "Games"])
+    teams = sorted(teams)
+    _, W, L, GW, GL, _ = _base(teams, played)
+    rt, form = ratings(teams, played), recent_form(ms, n_form, tz)
+    rows = [{"Team": t, "Strength %": rt[t] * 100, "Series (W-L)": f"{W[i]}-{L[i]}", "Games (W-L)": f"{GW[i]}-{GL[i]}",
+             "Game win %": GW[i] / (GW[i] + GL[i]) * 100 if GW[i] + GL[i] else float("nan"), "Form": form.get(t, ""),
+             "Games": int(GW[i] + GL[i])} for i, t in enumerate(teams) if GW[i] + GL[i]]
+    t = pd.DataFrame(rows).sort_values(["Strength %", "Games"], ascending=False).reset_index(drop=True)
+    t.insert(0, "Rank", range(1, len(t) + 1))
+    return t
 
 
 def series_odds(ra, rb, bo=3, mode="strength"):
@@ -269,20 +297,67 @@ def simulate_groups(played, unplayed, full, forced, brackets, groups, n_sim, mod
     return pd.concat(cur_all), pd.concat(res_all), pd.concat(heat)
 
 
-def overview_odds(matches, tournament, stages=None, n_sim=2000, mode="strength", cutoff=None):
-    """Standings + odds for one tournament with the saved config (or defaults). No UI. Returns None if too little data."""
-    ms = [m for m in matches if m.get("tournament", "Unknown") == tournament]
-    ms = filter_stages(ms, stages or default_stages(stages_of(ms)))
-    teams, played, unplayed, actual, full = split_matches(ms, cutoff)
-    if len(teams) < 2:
+def infer_brackets(ms_all, stage, groups=None):
+    """Brackets inferred from who reached later stages: the top-N teams of `stage` (per group) = Advanced, the rest = Eliminated.
+    None when unclear (no later stage yet, or the advancing teams are not a clean top-N)."""
+    info = stages_of(ms_all)
+    late = [s for s, pr in info.items() if pr > info.get(stage, 99)]
+    if not late:
         return None
-    cfg = load_config(tournament)
-    groups = {"All": teams}
-    if cfg["format"] == "groups":
-        gs = cfg.get("groups") or auto_groups(ms)
-        if gs:
-            groups = {g: [t for t in ts if t in teams] for g, ts in gs.items()}
-    return simulate_groups(tuple(played), tuple(unplayed), tuple(full), {}, cfg["brackets"], groups, n_sim, mode, False)
+    reached = set()
+    for m in filter_stages(ms_all, late):
+        for x in m.get("match2opponents", []):
+            nme = parsing.normalize_team(x.get("name"))
+            if nme and nme.upper() != "TBD":
+                reached.add(nme)
+    if not reached:
+        return None
+    ms = filter_stages(ms_all, [stage])
+    teams, played, _, _, _ = split_matches(ms)
+    ns = set()
+    for ts in (groups or {"All": teams}).values():
+        T = sorted(ts)
+        if len(T) < 2:
+            continue
+        order = standings(T, [m for m in played if m[0] in ts and m[1] in ts]).Team.tolist()
+        adv = [i for i, t in enumerate(order) if t in reached]
+        if not adv or adv != list(range(len(adv))) or len(adv) == len(T):
+            return None
+        ns.add(len(adv))
+    if len(ns) != 1:
+        return None
+    n = ns.pop()
+    return [{"start": 1, "end": n, "name": "Advanced"}, {"start": n + 1, "end": None, "name": "Eliminated"}]
+
+
+def overview_tables(matches, tournament, n_sim=2000, mode="strength", tz="UTC", standings=None):
+    """One entry per regular stage: {stage, groups, cur, res, brackets, source, finished}. No UI; [] if too little data.
+    Groups: saved config, else detected from the match sections (so separate tables), else one table.
+    Brackets: saved config (for its stages) > inferred from the teams that reached later stages > none (rank ranges only)."""
+    ms_all = [m for m in matches if m.get("tournament", "Unknown") == tournament]
+    info = stages_of(ms_all)
+    saved, cfg, out = has_config(tournament), load_config(tournament), []
+    for stage in sorted(default_stages(info), key=lambda s: (info[s], s)):
+        ms = filter_stages(ms_all, [stage])
+        teams, played, unplayed, _, full = split_matches(ms, None, tz)
+        if len(teams) < 2:
+            continue
+        use_saved = saved and (not cfg.get("stages") or stage in cfg["stages"])
+        sinfo = (standings or {}).get(stage)
+        gs = (cfg.get("groups") or pick_groups(teams, (sinfo or {}).get("groups"), auto_groups(ms))) if (use_saved and cfg["format"] == "groups") else \
+            ({} if use_saved else pick_groups(teams, (sinfo or {}).get("groups"), auto_groups(ms)))
+        groups = {g: [t for t in ts if t in teams] for g, ts in gs.items()} if gs else {"All": teams}
+        if use_saved:
+            brackets, source = cfg["brackets"], "saved configuration"
+        elif sinfo and sinfo["brackets"]:
+            brackets, source = sinfo["brackets"], "Liquipedia standings"
+        else:
+            inf = infer_brackets(ms_all, stage, groups if gs else None)
+            brackets, source = (inf, "inferred from the teams that reached later stages") if inf else ([], "none")
+        cur, res, _ = simulate_groups(tuple(played), tuple(unplayed), tuple(full), {}, brackets, groups, n_sim, mode, False)
+        out.append({"stage": stage, "groups": gs, "cur": cur, "res": res, "brackets": brackets, "source": source, "finished": not unplayed,
+                    "tiebreakers": (sinfo or {}).get("tiebreakers") or [], "consistent": (sinfo or {}).get("consistent", True)})
+    return out
 
 
 def has_config(tournament):
@@ -296,7 +371,7 @@ def team_games(teams, played):
     return dict(zip(teams, (GW + GL).tolist()))
 
 
-def _finished_series(ms):
+def _finished_series(ms, tz="UTC"):
     """[(WIB time, team A, team B, games A, games B, winner 1/2, stage)] for finished series, oldest first."""
     out = []
     for m in ms:
@@ -310,40 +385,118 @@ def _finished_series(ms):
             if gw in ("1", "2"):
                 s[int(gw) - 1] += 1
         stage = parsing.get_stage_info(m.get("pagename"), m.get("section"))[0]
-        out.append((parsing.to_wib(m.get("date")), o[0], o[1], s[0], s[1], int(w), stage))
+        out.append((parsing.to_local(m.get("date"), tz), o[0], o[1], s[0], s[1], int(w), stage))
     out.sort(key=lambda r: r[0] if pd.notna(r[0]) else pd.Timestamp.min)
     return out
 
 
-def recent_form(ms, n=5):
+def recent_form(ms, n=5, tz="UTC"):
     """{team: '🟩🟥🟩…'} for the last n finished series, oldest on the left."""
     res = {}
-    for _, a, b, _, _, w, _ in _finished_series(ms):
+    for _, a, b, _, _, w, _ in _finished_series(ms, tz):
         res.setdefault(a, []).append("🟩" if w == 1 else "🟥")
         res.setdefault(b, []).append("🟩" if w == 2 else "🟥")
     return {t: "".join(v[-n:]) for t, v in res.items()}
 
 
-def recent_results(ms, n=8):
-    rows = [{"When (WIB)": "TBA" if pd.isna(t) else f"{t:%a %d %b %H:%M}", "Team A": a, "Score": f"{sa}–{sb}", "Team B": b, "Stage": stg}
-            for t, a, b, sa, sb, w, stg in reversed(_finished_series(ms))][:n]
-    return pd.DataFrame(rows, columns=["When (WIB)", "Team A", "Score", "Team B", "Stage"])
+def recent_results(ms, n=8, tz="UTC"):
+    rows = [{"When": "TBA" if pd.isna(t) else f"{t:%a %d %b %H:%M}", "Team A": a, "Score": f"{sa}–{sb}", "Team B": b, "Stage": stg}
+            for t, a, b, sa, sb, w, stg in reversed(_finished_series(ms, tz))][:n]
+    return pd.DataFrame(rows, columns=["When", "Team A", "Score", "Team B", "Stage"])
 
 
-def match_center(ms, n_up=8, n_res=8, now=None):
+def match_center(ms, n_up=8, n_res=8, now=None, tz="UTC"):
     """(upcoming series with win odds, latest results) from one tournament's raw matches. Stale schedule entries are skipped."""
     teams, played, unplayed, _, _ = split_matches(ms)
-    rt, gp, form = ratings(teams, played), team_games(teams, played), recent_form(ms)
-    now = now if now is not None else parsing.to_wib(pd.Timestamp.now("UTC"))
+    rt, gp, form = ratings(teams, played), team_games(teams, played), recent_form(ms, 5, tz)
+    now = now if now is not None else parsing.to_local(pd.Timestamp.now("UTC"), tz)
     rows = []
     for a, b, dt, bo in unplayed:
-        t = parsing.to_wib(dt)
+        t = parsing.to_local(dt, tz)
         if pd.notna(t) and t < now - pd.Timedelta(days=1):
             continue
         o = series_odds(rt[a], rt[b], bo)
-        rows.append({"_t": t, "When (WIB)": "TBA" if pd.isna(t) else f"{t:%a %d %b %H:%M}", "Team A": a, "Team B": b, "BO": bo,
+        rows.append({"_t": t, "When": "TBA" if pd.isna(t) else f"{t:%a %d %b %H:%M}", "Team A": a, "Team B": b, "BO": bo,
                      "A wins %": o["A"] * 100, "Draw %": o["draw"] * 100, "B wins %": o["B"] * 100,
                      "Form A": form.get(a, ""), "Form B": form.get(b, ""), "Games (min)": min(gp[a], gp[b])})
     rows.sort(key=lambda r: r["_t"] if pd.notna(r["_t"]) else pd.Timestamp.max)
-    cols = ["When (WIB)", "Team A", "Team B", "BO", "A wins %", "Draw %", "B wins %", "Form A", "Form B", "Games (min)"]
-    return pd.DataFrame([{k: v for k, v in r.items() if k != "_t"} for r in rows[:n_up]], columns=cols), recent_results(ms, n_res)
+    cols = ["When", "Team A", "Team B", "BO", "A wins %", "Draw %", "B wins %", "Form A", "Form B", "Games (min)"]
+    return pd.DataFrame([{k: v for k, v in r.items() if k != "_t"} for r in rows[:n_up]], columns=cols), recent_results(ms, n_res, tz)
+
+
+STATUS_NAMES = {"seedup": "Advance (seeded)", "up": "Advance", "stayup": "Stay up", "stay": "Stay", "down": "Drop down",
+                "elim": "Eliminated", "elimination": "Eliminated", "dq": "Disqualified"}
+TIEBREAK_NAMES = {"full.matchscore": "match score", "full.gamescore": "game score", "full.matchdiff": "match difference",
+                  "full.gamediff": "game difference", "h2hlegacy.matchscore": "head-to-head match score",
+                  "h2hlegacy.gamescore": "head-to-head game score", "full.disqualified": "disqualification", "full.manual": "manual decision"}
+
+
+def _runs(status):
+    out, start = [], 0
+    for i in range(1, len(status) + 1):
+        if i == len(status) or status[i] != status[start]:
+            out.append((start + 1, i, status[start]))
+            start = i
+    return out
+
+
+_GENERIC = {"", "standings", "standing", "table", "group table", "league table", "results", "group stage"}
+
+
+def _group_name(t):
+    """Name of a standings table: an informative section/title if there is one, else 'Group A/B/...' from the table index."""
+    for cand in (t.get("section"), t.get("title")):
+        c = str(cand or "").strip()
+        if c.lower() not in _GENERIC:
+            return c
+    return f"Group {chr(65 + int(t.get('standingsindex') or 0) % 26)}"
+
+
+def pick_groups(teams, *candidates):
+    """First candidate grouping with 2+ groups that covers every team exactly once; {} if none does."""
+    for gs in candidates:
+        if not gs or len(gs) < 2:
+            continue
+        seen = [x for ts in gs.values() for x in ts]
+        if set(teams) <= set(seen) and len(seen) == len(set(seen)):
+            return gs
+    return {}
+
+
+def standings_info(data):
+    """Parse a trimmed Liquipedia standings snapshot into {stage: {groups, brackets, tiebreakers, consistent}}.
+    groups: {title: [teams]} when the stage has 2+ tables; brackets: contiguous placement ranges that share an advancement
+    status (from the final round); tiebreakers: the league's own tie-break order."""
+    if not data or not data.get("tables"):
+        return {}
+    ents = data.get("entries") or []
+    per = {}
+    for t in data["tables"]:
+        es = [e for e in ents if e.get("pagename") == t.get("pagename") and e.get("standingsindex") == t.get("standingsindex")]
+        if not es:
+            continue
+        last = max(e.get("roundindex") or 0 for e in es)
+        fin = sorted((e for e in es if (e.get("roundindex") or 0) == last), key=lambda e: e.get("placement") or 99)
+        stage = parsing.get_stage_info(t.get("pagename"), t.get("section"))[0]
+        per.setdefault(stage, []).append({
+            "title": _group_name(t), "idx": t.get("standingsindex") or 0, "tb": [TIEBREAK_NAMES.get(x, x) for x in t.get("tiebreakers") or []],
+            "teams": [parsing.normalize_team(e.get("opponentname")) for e in fin],
+            "status": [str(e.get("currentstatus") or e.get("definitestatus") or "") for e in fin]})
+    out = {}
+    for stage, tabs in per.items():
+        shapes = []
+        for tb in tabs:
+            runs = _runs(tb["status"]) if tb["status"] else []
+            shapes.append(tuple(runs) if len(runs) > 1 or (runs and runs[0][2]) else ())
+        common, cnt = collections.Counter(shapes).most_common(1)[0]
+        brackets = [{"start": s, "end": (None if i == len(common) - 1 else e),
+                     "name": STATUS_NAMES.get(st, st.replace("_", " ").title() or "Other")} for i, (s, e, st) in enumerate(common)] if common else []
+        names = {}
+        for tb in sorted(tabs, key=lambda x: x["idx"]):  # unique group names (never let two tables overwrite each other)
+            nm = tb["title"] if tb["title"] not in names else f"{tb['title']} ({tb['idx'] + 1})"
+            names[nm] = tb["teams"]
+        allt = [x for v in names.values() for x in v]
+        groups = names if len(tabs) > 1 and len(allt) == len(set(allt)) else {}  # overlapping tables are rounds, not groups
+        out[stage] = {"groups": groups, "brackets": brackets,
+                      "tiebreakers": tabs[0]["tb"], "consistent": cnt == len(shapes)}
+    return out
