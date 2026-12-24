@@ -15,6 +15,7 @@ def _cache(f):
 SEP = "|"
 LISTS = ["blue_picks", "red_picks", "blue_bans", "red_bans"]
 COLS = ["date", "tournament", "stage", "blue", "red", "winner"] + LISTS  # winner: blue/red
+EXTRA = ["tier", "patch", "league", "length_s", "mapmode", "venue"]  # optional context from the Liquipedia records (absent in uploaded CSVs)
 
 
 def demo_data(n=600, seed=7):
@@ -194,13 +195,28 @@ def from_liquipedia(matches):
                 ch = [ex.get(f"team{i + 1}champion{k}") for k in range(1, 6)]
                 return ch if all(ch) else [p["champion"] for p in go[i].get("players", []) if isinstance(p, dict) and p.get("champion")]
             bans = lambda i: [ex[f"team{i + 1}ban{k}"] for k in range(1, 6) if ex.get(f"team{i + 1}ban{k}")]
+            tier = pd.to_numeric(m.get("liquipediatier"), errors="coerce")
             rows.append(dict(
+                tier=tier, patch=str(g.get("patch") or m.get("patch") or "").strip(), league=str(m.get("series") or "").strip(),
+                length_s=_length_s(g.get("length")), mapmode=str(ex.get("mapmode") or "").strip().lower(), venue=str(m.get("type") or "").strip(),
                 date=date, tournament=m.get("tournament") or m.get("parent") or "Unknown",
                 stage=stype, stage_priority=sprio, blue=opps[b], red=opps[r],
                 winner="blue" if int(w) - 1 == b else "red",
                 blue_picks=SEP.join(picks(b)), red_picks=SEP.join(picks(r)),
                 blue_bans=SEP.join(bans(b)), red_bans=SEP.join(bans(r))))
-    return pd.DataFrame(rows, columns=COLS + ["stage_priority"])
+    df = pd.DataFrame(rows, columns=COLS + ["stage_priority"] + EXTRA)
+    if len(df):  # a few matches have no patch written yet: take it from the neighbouring games of the same tournament
+        df["patch"] = df.groupby("tournament", sort=False)["patch"].transform(lambda s: s.replace("", np.nan).ffill().bfill()).fillna("")
+    return df
+
+
+def _length_s(x):
+    """'14:00' or '1:02:03' -> seconds; NaN when missing."""
+    try:
+        parts = [int(p) for p in str(x).split(":")]
+    except ValueError:
+        return float("nan")
+    return float(sum(p * 60 ** i for i, p in enumerate(reversed(parts)))) if 1 < len(parts) <= 3 else float("nan")
 
 
 @_cache
@@ -285,3 +301,195 @@ def role_meta(df, roles, profiles, top=5, min_match=60.0):
             g["Sample"] = g.Picks.map(reliability)
             tabs[r] = g.sort_values(["Picks", "Win %"], ascending=False).head(top).rename(columns={"hero": "Hero"}).drop(columns="Wins").reset_index(drop=True)
     return tabs, check
+
+
+def hero_highlights(t, info, min_picks=10, min_win_picks=10, rise=5.0, fall=5.0, win_hi=58.0):
+    """Plain-language hero findings from a meta_change table (selected data). Returns [(icon, text)], at most 4 lines.
+    Sample rules: presence rises need >= min_picks (10 = Medium sample) picks now; win-rate lines need >= min_win_picks picks; fallers need >= 8% presence before."""
+    out = []
+    if t is None or t.empty or not info.get("prev_games"):
+        return out
+    r = t[(t.Picks >= min_picks) & (t["Δ Presence"] >= rise)].nlargest(1, "Δ Presence")
+    for _, x in r.iterrows():
+        out.append(("🔥", f"**{x.Hero}** is on the rise: presence {x['Presence % before']:.0f}% → {x['Presence %']:.0f}% "
+                          f"over the last {info['cur_games']} games ({x.Picks} picks, {x.Sample.split()[-1]} sample)."))
+    f = t[(t["Presence % before"] >= 8) & (t["Δ Presence"] <= -fall)].nsmallest(1, "Δ Presence")
+    for _, x in f.iterrows():
+        out.append(("📉", f"**{x.Hero}** is fading: presence {x['Presence % before']:.0f}% → {x['Presence %']:.0f}%."))
+    w = t[(t.Picks >= min_win_picks) & t["Win %"].notna()]
+    if not w.empty:
+        x = w.loc[w["Win %"].idxmax()]
+        if x["Win %"] >= win_hi:
+            out.append(("🏆", f"**{x.Hero}** is winning: {x['Win %']:.0f}% win rate in {x.Picks} picks ({x.Sample.split()[-1]} sample)."))
+        y = w.loc[w["Win %"].idxmin()]
+        if 100 - y["Win %"] >= win_hi:
+            out.append(("⚠️", f"**{y.Hero}** is struggling: {y['Win %']:.0f}% win rate in {y.Picks} picks ({y.Sample.split()[-1]} sample)."))
+    return out
+
+
+def by_tier(df, tier_max=None):
+    """Games of tournaments up to tier `tier_max` (1 = top tier). Games without a tier are kept; no filter when tier_max is None or there is no tier column."""
+    if tier_max is None or "tier" not in df.columns:
+        return df
+    return df[df["tier"].isna() | (df["tier"] <= tier_max)].reset_index(drop=True)
+
+
+def cached_games(data_dir="data", tier_max=None):
+    """Every game in the cached tournament snapshots (data/*.json) as a games table; empty when there are none."""
+    import hero_sync
+    ms = hero_sync.load_matches(data_dir)
+    if not ms:
+        return pd.DataFrame(columns=COLS)
+    df = from_liquipedia(ms)
+    return by_tier(prepare(df), tier_max) if len(df) else pd.DataFrame(columns=COLS)
+
+
+def data_coverage(matches):
+    """What the raw Liquipedia matches contain, as shares and counts (for the 'what the data contains' panel). Which fields exist decides which
+    variables the model can use: e.g. per-game player names are needed for player features."""
+    n = ng = 0
+    c = dict(patch=0, tier=0, length=0, mapmode=0, picks5=0, lineup5=0, slot_players=0)
+    tiers, patches, leagues, modes = {}, {}, {}, {}
+    for m in matches:
+        n += 1
+        t = str(m.get("liquipediatier") or "")
+        if t:
+            tiers[t] = tiers.get(t, 0) + 1
+        if m.get("series"):
+            leagues[m["series"]] = leagues.get(m["series"], 0) + 1
+        opps = m.get("match2opponents") or []
+        if len(opps) >= 2 and all(len(o.get("match2players") or []) >= 5 for o in opps[:2]):
+            c["lineup5"] += 1
+        for g in m.get("match2games") or []:
+            if str(g.get("winner", "")) not in ("1", "2"):
+                continue
+            ng += 1
+            ex = g.get("extradata") or {}
+            p = str(g.get("patch") or m.get("patch") or "")
+            c["patch"] += bool(p)
+            if p:
+                patches[p] = patches.get(p, 0) + 1
+            c["tier"] += bool(t)
+            c["length"] += bool(g.get("length"))
+            if ex.get("mapmode"):
+                c["mapmode"] += 1
+                modes[ex["mapmode"]] = modes.get(ex["mapmode"], 0) + 1
+            c["picks5"] += all(ex.get(f"team{i}champion{k}") for i in (1, 2) for k in range(1, 6))
+            part = g.get("participants")
+            c["slot_players"] += bool(isinstance(part, dict) and any(isinstance(part.get(f"{i}_{k}"), dict) and part[f"{i}_{k}"].get("player") for i in (1, 2) for k in range(1, 6)))
+    return {"matches": n, "games": ng, **c, "tiers": tiers, "patches": patches, "leagues": leagues, "mapmodes": modes}
+
+
+# ---------- scouting report ----------
+SLOTS = ["EXP", "Jungle", "Mid", "Gold", "Roam"]  # pick order in the match data (checked against hero roles: see role_meta)
+
+
+def _hero_counts(lists):
+    return lists.explode().dropna().value_counts()
+
+
+def scout(df, team, last=None, league=None, min_sig=4):
+    """Everything about how one team drafts, from the games it played (its last `last` games if given). `league` = games table used for league-wide
+    pick rates (default df). Returns None when the team has no games. All hero tables carry a Sample label; the data has no pick order, so there
+    is no first-pick/first-ban information."""
+    league = df if league is None else league
+    parts = []
+    for s, o in (("blue", "red"), ("red", "blue")):
+        m = df[df[s] == team]
+        parts.append(pd.DataFrame({"date": m.date, "side": s, "opp": m[o], "win": (m.winner == s).astype(int),
+                                   "picks": m[f"{s}_picks"], "bans": m[f"{s}_bans"], "against": m[f"{o}_bans"]}))
+    g = pd.concat(parts).sort_values("date", kind="stable")
+    if last:
+        g = g.tail(int(last))
+    n = len(g)
+    if not n:
+        return None
+    out = {"team": team, "games": n, "wins": int(g.win.sum()), "win_rate": g.win.mean() * 100, "date_min": g.date.min(), "date_max": g.date.max(),
+           "form": "".join("W" if w else "L" for w in g.win.tail(10))}
+    for s in ("blue", "red"):
+        x = g[g.side == s]
+        out[f"{s}_games"], out[f"{s}_win_rate"] = len(x), (x.win.mean() * 100 if len(x) else float("nan"))
+    full = g.picks.str.len() == len(SLOTS)  # slots are roles only when all five picks are listed
+    parts = [pd.DataFrame({"Role": r, "Hero": g.picks[full].str[k], "win": g.win[full]}) for k, r in enumerate(SLOTS)]
+    L = pd.concat(parts)
+    roles = L.groupby(["Role", "Hero"]).win.agg(Picks="size", Wins="sum").reset_index()
+    nf = max(int(full.sum()), 1)
+    roles["Share %"], roles["Win %"] = roles.Picks / nf * 100, roles.Wins / roles.Picks * 100
+    roles["Sample"] = roles.Picks.map(reliability)
+    roles["Role"] = pd.Categorical(roles.Role, SLOTS, ordered=True)
+    out["roles"] = roles.sort_values(["Role", "Picks", "Hero"], ascending=[True, False, True]).drop(columns="Wins").reset_index(drop=True)
+    pool = []
+    for r in SLOTS:
+        x = roles[roles.Role == r].sort_values("Picks", ascending=False)
+        if len(x):
+            pool.append({"Role": r, "Heroes used": int((x.Picks >= 2).sum()), "Most played": x.Hero.iloc[0], "Top-3 share %": x.Picks.head(3).sum() / x.Picks.sum() * 100})
+    out["pool"] = pd.DataFrame(pool, columns=["Role", "Heroes used", "Most played", "Top-3 share %"])
+    # per hero (any role): signature picks vs the league, and the picks a ban would hurt most (win rate with vs without the hero)
+    P = g.explode("picks").dropna(subset=["picks"]).rename(columns={"picks": "Hero"})
+    h = P.groupby("Hero").win.agg(Picks="size", Wins="sum")
+    h["Pick %"], h["Win %"] = h.Picks / n * 100, h.Wins / h.Picks * 100
+    h["Sample"] = h.Picks.map(reliability)
+    lg = pd.concat([league.blue_picks, league.red_picks]).explode().dropna().value_counts() / max(2 * len(league), 1)
+    h["League pick %"] = h.index.map(lambda x: lg.get(x, 0.0) * 100)
+    h["Lift ×"] = h["Pick %"] / h["League pick %"].clip(lower=100 / max(2 * len(league), 1))
+    h = h.reset_index()
+    out["heroes"] = h.drop(columns="Wins").sort_values("Picks", ascending=False).reset_index(drop=True)
+    out["signature"] = h[h.Picks >= min_sig].sort_values(["Lift ×", "Picks"], ascending=False)[["Hero", "Picks", "Pick %", "League pick %", "Lift ×", "Win %", "Sample"]].reset_index(drop=True)
+    bb, ba = _hero_counts(g.bans), _hero_counts(g.against)
+    mk = lambda s, col: pd.DataFrame({"Hero": s.index, col: s.values, f"{col} %": s.values / n * 100}).reset_index(drop=True)
+    out["bans_by"], out["bans_against"] = mk(bb, "Bans"), mk(ba, "Bans")
+    t = h[h.Picks >= 3].copy()
+    wn, tw = n - t.Picks, int(g.win.sum())  # games without the hero and the team's wins in them
+    t["Win % with"], t["Win % without"] = t.Wins / t.Picks * 100, ((tw - t.Wins) / wn.where(wn >= 3)) * 100
+    t["Edge (pts)"] = t["Win % with"] - t["Win % without"]
+    t["Impact (pts)"] = t["Pick %"] / 100 * t["Edge (pts)"]  # win-rate points the team would lose if it had to play like it does without the hero
+    t["Banned against them %"] = t.Hero.map(lambda x: ba.get(x, 0) / n * 100)
+    out["ban_targets"] = t.sort_values(["Impact (pts)", "Picks"], ascending=False, na_position="last")[
+        ["Hero", "Picks", "Pick %", "Win % with", "Win % without", "Edge (pts)", "Impact (pts)", "Banned against them %", "Sample"]].reset_index(drop=True)
+    return out
+
+
+def h2h(df, a, b):
+    """Record between two teams: games, wins of each, and the games each won on blue side."""
+    m = df[((df.blue == a) & (df.red == b)) | ((df.blue == b) & (df.red == a))]
+    wa = int((((m.blue == a) & (m.winner == "blue")) | ((m.red == a) & (m.winner == "red"))).sum())
+    return {"games": len(m), "a_wins": wa, "b_wins": len(m) - wa}
+
+
+def contested(sa, sb, min_pct=10.0):
+    """Heroes both teams pick often (pick % of each team's games >= min_pct): the likely battleground for bans."""
+    t = sa["heroes"][["Hero", "Picks", "Pick %"]].merge(sb["heroes"][["Hero", "Picks", "Pick %"]], on="Hero", suffixes=(f" ({sa['team']})", f" ({sb['team']})"))
+    ka, kb = f"Pick % ({sa['team']})", f"Pick % ({sb['team']})"
+    t = t[(t[ka] >= min_pct) & (t[kb] >= min_pct)]
+    return t.assign(_m=t[[ka, kb]].min(axis=1)).sort_values("_m", ascending=False).drop(columns="_m").reset_index(drop=True)
+
+
+def scout_notes(s, min_games=15):
+    """A few plain-language findings from a scout() result. Only states what the sample supports; returns a list of strings."""
+    out = []
+    if s["games"] < min_games:
+        out.append(f"Only {s['games']} games: treat everything below as hints, not patterns.")
+    sg = s["signature"]
+    sg = sg[(sg.Picks >= 5) & (sg["Lift ×"] >= 1.5)]
+    if len(sg):
+        x = sg.iloc[0]
+        out.append(f"Signature pick: **{x.Hero}**, played in {x['Pick %']:.0f}% of their games (league average {x['League pick %']:.0f}%)"
+                   + (f", {x['Win %']:.0f}% win rate ({x.Sample.split()[-1]} sample)." if x.Picks >= 10 else f" ({x.Picks} games, too few to judge its results)."))
+    bt = s["ban_targets"]
+    bt = bt[(bt.Picks >= 5) & (bt["Impact (pts)"] >= 3)]
+    if len(bt):
+        x = bt.iloc[0]
+        out.append(f"Biggest ban target: **{x.Hero}**. They win {x['Win % with']:.0f}% with it and {x['Win % without']:.0f}% without it ({x.Picks} games)"
+                   + (", yet opponents never ban it." if x["Banned against them %"] == 0 else
+                      f", yet opponents ban it in only {x['Banned against them %']:.0f}% of games." if x["Banned against them %"] < 15 else
+                      f"; opponents already ban it in {x['Banned against them %']:.0f}% of games."))
+    pool = s["pool"]
+    nar = pool[(pool["Top-3 share %"] >= 90) & (pool["Heroes used"] <= 4)]
+    if len(nar):
+        x = nar.iloc[0]
+        out.append(f"Narrow {x.Role} pool: three heroes cover {x['Top-3 share %']:.0f}% of their games there (most played: {x['Most played']}).")
+    if min(s["blue_games"], s["red_games"]) >= 10 and abs(s["blue_win_rate"] - s["red_win_rate"]) >= 15:
+        better = "blue" if s["blue_win_rate"] > s["red_win_rate"] else "red"
+        out.append(f"Side matters for them: {s['blue_win_rate']:.0f}% on blue ({s['blue_games']} games) vs {s['red_win_rate']:.0f}% on red ({s['red_games']} games); stronger on {better}.")
+    return out
+
